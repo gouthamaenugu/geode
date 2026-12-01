@@ -146,6 +146,11 @@ public class DefaultQuery implements Query {
   private static final ThreadLocal<Map<String, Set<String>>> pdxClassToMethodsMap =
       ThreadLocal.withInitial(HashMap::new);
 
+  public static void clearPdxThreadLocals() {
+    pdxClassToFieldsMap.remove();
+    pdxClassToMethodsMap.remove();
+  }
+
   public static void setPdxClasstoMethodsmap(Map<String, Set<String>> map) {
     pdxClassToMethodsMap.set(map);
   }
@@ -365,8 +370,7 @@ public class DefaultQuery implements Query {
       observer.endQuery();
       long endTime = statisticsClock.getTime();
       updateStatistics(endTime - startTime);
-      pdxClassToFieldsMap.remove();
-      pdxClassToMethodsMap.remove();
+      clearPdxThreadLocals();
       ExecutionContext.isCanceled.remove();
       ((TXManagerImpl) cache.getCacheTransactionManager()).unpauseTransaction(tx);
     }

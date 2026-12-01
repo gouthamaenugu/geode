@@ -51,6 +51,8 @@ import org.apache.geode.internal.cache.InternalRegionFactory;
 import org.apache.geode.internal.cache.TXManagerImpl;
 import org.apache.geode.internal.cache.TXStateProxy;
 import org.apache.geode.internal.statistics.StatisticsManager;
+import org.apache.geode.pdx.FieldType;
+import org.apache.geode.pdx.JSONFormatter;
 import org.apache.geode.pdx.PdxInitializationException;
 
 public class PeerTypeRegistrationTest {
@@ -78,6 +80,48 @@ public class PeerTypeRegistrationTest {
     when(factory.create(eq(PeerTypeRegistration.REGION_NAME))).thenReturn(region);
     when(region.getRegionService()).thenReturn(internalCache);
     when(internalCache.getCacheTransactionManager()).thenReturn(txManager);
+  }
+
+  @Test
+  public void schemaEpochTracksOnlyNewVisibleFieldsOfExistingNonJsonClasses() {
+    PeerTypeRegistration registry = new PeerTypeRegistration(internalCache);
+    PdxType original = new PdxType("Record", false);
+    original.addField(new PdxField("id", 0, -1, FieldType.INT, false));
+    registry.updateLocalAndReverseMaps(1, original);
+    registry.updateLocalAndReverseMaps(1, new PdxType(original));
+
+    PdxType anotherClass = new PdxType("AnotherRecord", false);
+    anotherClass.addField(new PdxField("flag", 0, -1, FieldType.BOOLEAN, false));
+    registry.updateLocalAndReverseMaps(2, anotherClass);
+    PdxType deleted = new PdxType(original);
+    PdxField deletedField = new PdxField("flag", 1, -1, FieldType.BOOLEAN, false);
+    deletedField.setDeleted(true);
+    deleted.addField(deletedField);
+    registry.updateLocalAndReverseMaps(3, deleted);
+
+    PdxType json = new PdxType(JSONFormatter.JSON_CLASSNAME, false);
+    registry.updateLocalAndReverseMaps(4, json);
+    PdxType evolvedJson = new PdxType(json);
+    evolvedJson.addField(new PdxField("flag", 0, -1, FieldType.BOOLEAN, false));
+    registry.updateLocalAndReverseMaps(5, evolvedJson);
+    assertThat(registry.getSchemaEpoch()).isZero();
+    assertThat(registry.getFieldEpoch("Record", "flag")).isZero();
+
+    PdxType evolved = new PdxType(original);
+    evolved.addField(new PdxField("flag", 1, -1, FieldType.BOOLEAN, false));
+    registry.updateLocalAndReverseMaps(6, evolved);
+    long epoch = registry.getSchemaEpoch();
+    assertThat(epoch).isPositive();
+    assertThat(registry.getFieldEpoch("Record", "flag")).isEqualTo(epoch);
+    assertThat(registry.getFieldEpoch("Record", "id")).isZero();
+    assertThat(registry.getPdxTypeForField("flag", "Record")).isSameAs(evolved);
+
+    registry.updateLocalAndReverseMaps(6, new PdxType(evolved));
+    PdxType reordered = new PdxType("Record", false);
+    reordered.addField(new PdxField("flag", 0, -1, FieldType.BOOLEAN, false));
+    reordered.addField(new PdxField("id", 1, -1, FieldType.INT, false));
+    registry.updateLocalAndReverseMaps(7, reordered);
+    assertThat(registry.getSchemaEpoch()).isEqualTo(epoch);
   }
 
   @Test

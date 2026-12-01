@@ -26,7 +26,6 @@ import java.util.Set;
 import org.apache.logging.log4j.Logger;
 
 import org.apache.geode.cache.query.FunctionDomainException;
-import org.apache.geode.cache.query.Index;
 import org.apache.geode.cache.query.NameResolutionException;
 import org.apache.geode.cache.query.QueryInvocationTargetException;
 import org.apache.geode.cache.query.QueryService;
@@ -891,25 +890,24 @@ public class QueryUtils {
       return null;
     }
 
-    // Do not use PrimaryKey Index
-    IndexData rhsIndxData = QueryUtils.getAvailableIndexIfAny(rhs, context, false);
-    if (rhsIndxData == null) {
-      // release the lock held on lhsIndex as it will not be used
-      Index index = lhsIndxData.getIndex();
-      Index prIndex = ((AbstractIndex) index).getPRIndex();
-      if (prIndex != null) {
-        ((PartitionedIndex) prIndex).releaseIndexReadLockForRemove();
-      } else {
-        ((AbstractIndex) index).releaseIndexReadLockForRemove();
+    IndexData rhsIndxData = null;
+    boolean useIndexes = false;
+    try {
+      rhsIndxData = QueryUtils.getAvailableIndexIfAny(rhs, context, false);
+      if (rhsIndxData != null && lhsIndxData.getIndex().isValid()
+          && rhsIndxData.getIndex().isValid()) {
+        useIndexes = true;
+        return new IndexData[] {lhsIndxData, rhsIndxData};
       }
       return null;
+    } finally {
+      if (!useIndexes) {
+        lhsIndxData.releaseReadLock();
+        if (rhsIndxData != null) {
+          rhsIndxData.releaseReadLock();
+        }
+      }
     }
-    IndexProtocol lhsIndx = lhsIndxData.getIndex();
-    IndexProtocol rhsIndx = rhsIndxData.getIndex();
-    if (lhsIndx.isValid() && rhsIndx.isValid()) {
-      return new IndexData[] {lhsIndxData, rhsIndxData};
-    }
-    return null;
   }
 
   /**

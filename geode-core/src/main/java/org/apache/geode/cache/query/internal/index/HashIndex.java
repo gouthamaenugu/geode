@@ -103,6 +103,9 @@ public class HashIndex extends AbstractIndex {
    * List<RegionEntry>)>. Package access for unit tests.
    */
   final HashIndexSet entriesSet;
+  // HashIndexSet stores entries without their original keys and evaluates keys
+  // again during lookup. After evolution that cannot identify an old UNDEFINED slot.
+  private final Set<RegionEntry> undefinedEntries = ConcurrentHashMap.newKeySet();
 
   /**
    * Map for RegionEntries=>value of indexedExpression (reverse map) maintained by the HashIndexSet
@@ -238,6 +241,9 @@ public class HashIndex extends AbstractIndex {
         if (newKey != null && oldKey != null) {
           removeFromEntriesSet(oldKey, entry, false, indexSlot);
         }
+        if (newKey == QueryService.UNDEFINED) {
+          undefinedEntries.add(entry);
+        }
         // Update Stats after real addition
         internalIndexStats.incNumValues(1);
 
@@ -329,6 +335,9 @@ public class HashIndex extends AbstractIndex {
   private void removeFromEntriesSet(Object newKey, RegionEntry entry, boolean updateReverseMap,
       int ignoreThisSlot) {
     if (entriesSet.remove(newKey, entry, ignoreThisSlot)) {
+      if (updateReverseMap || newKey == QueryService.UNDEFINED) {
+        undefinedEntries.remove(entry);
+      }
       if (updateReverseMap && IndexManager.isObjectModificationInplace()) {
         entryToValuesMap.remove(entry);
       }
@@ -782,23 +791,23 @@ public class HashIndex extends AbstractIndex {
   }
 
   @Override
+  boolean hasUndefinedMapping() {
+    return !undefinedEntries.isEmpty();
+  }
+
+  @Override
   void recreateIndexData() throws IMQException {
-    // Mark the data maps to null & call the initialization code of index
+    recordIndexRecreation();
+    rebuildIndexData();
+  }
+
+  @Override
+  void rebuildIndexData() throws IMQException {
+    internalIndexStats.incNumValues(-entriesSet.size());
     entriesSet.clear();
+    undefinedEntries.clear();
     if (IndexManager.isObjectModificationInplace()) {
       entryToValuesMap.clear();
-    }
-    int numKeys = (int) internalIndexStats.getNumberOfKeys();
-    if (numKeys > 0) {
-      internalIndexStats.incNumKeys(-numKeys);
-    }
-    int numValues = (int) internalIndexStats.getNumberOfValues();
-    if (numValues > 0) {
-      internalIndexStats.incNumValues(-numValues);
-    }
-    int updates = (int) internalIndexStats.getNumUpdates();
-    if (updates > 0) {
-      internalIndexStats.incNumUpdates(updates);
     }
     initializeIndex(true);
   }
@@ -1017,7 +1026,7 @@ public class HashIndex extends AbstractIndex {
       isFirstItrOnEntry = ((FunctionalIndexCreationHelper) helper).isFirstIteratorRegionEntry;
       additionalProj = ((FunctionalIndexCreationHelper) helper).additionalProj;
       Object[] params1 = {new QRegion(rgn, false)};
-      initContext = new ExecutionContext(params1, cache);
+      initContext = newIndexExecutionContext(params1);
       if (isFirstItrOnEntry) {
         indexInitIterators = fromIterators;
       } else {
@@ -1076,7 +1085,7 @@ public class HashIndex extends AbstractIndex {
           // will force a
           // crawl through the index to remove the entry if it exists, even if it is not present at
           // the provided key
-          entriesSet.remove(QueryService.UNDEFINED, target, -1);
+          removeFromEntriesSet(QueryService.UNDEFINED, target, true);
         } else {
           throw new IMQException(tme);
         }
@@ -1294,7 +1303,7 @@ public class HashIndex extends AbstractIndex {
       DummyQRegion dQRegion = new DummyQRegion(rgn);
       dQRegion.setEntry(target);
       Object[] params = {dQRegion};
-      ExecutionContext context = new ExecutionContext(params, cache);
+      ExecutionContext context = newIndexExecutionContext(params);
       context.newScope(IndexCreationHelper.INDEX_QUERY_SCOPE_ID);
 
       if (dependencyGraph != null) {

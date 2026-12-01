@@ -48,6 +48,12 @@ public class MapRangeIndex extends AbstractMapIndex {
      */
     // TODO:Asif : The statistics data needs to be modified appropriately
     // for the clear operation
+    for (AbstractIndex child : mapKeyToValueIndex.values()) {
+      ((RangeIndex) child).clearMappings();
+    }
+    if (getPRIndex() == null) {
+      internalIndexStats.incNumMapIndexKeys(-mapKeyToValueIndex.size());
+    }
     mapKeyToValueIndex.clear();
     entryToMapKeysMap.clear();
     initializeIndex(true);

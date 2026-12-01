@@ -63,6 +63,11 @@ public class MemoryIndexStore implements IndexStore {
 
   // number of keys
   private final AtomicInteger numIndexKeys = new AtomicInteger(0);
+  private final AtomicInteger undefinedMappings = new AtomicInteger();
+
+  boolean hasUndefinedMapping() {
+    return undefinedMappings.get() != 0;
+  }
 
   // Map for RegionEntries=>value of indexedExpression (reverse map)
   private ConcurrentMap entryToValuesMap;
@@ -261,6 +266,9 @@ public class MemoryIndexStore implements IndexStore {
     } catch (TypeMismatchException ex) {
       throw new IMQException("Could not add object of type " + indexKey.getClass().getName(), ex);
     }
+    if (indexKey == QueryService.UNDEFINED) {
+      undefinedMappings.incrementAndGet();
+    }
     internalIndexStats.incNumValues(1);
   }
 
@@ -322,8 +330,9 @@ public class MemoryIndexStore implements IndexStore {
       throws IMQException {
     boolean found = false;
     boolean possiblyAlreadyRemoved = false;
+    Object newKey;
     try {
-      Object newKey = convertToIndexKey(key, entry);
+      newKey = convertToIndexKey(key, entry);
       if (DefaultQuery.testHook != null) {
         DefaultQuery.testHook.doTestHook(DefaultQuery.TestHook.SPOTS.ATTEMPT_REMOVE, null, null);
       }
@@ -401,6 +410,9 @@ public class MemoryIndexStore implements IndexStore {
       throw new IMQException("Could not add object of type " + key.getClass().getName(), ex);
     }
     if (found) {
+      if (newKey == QueryService.UNDEFINED) {
+        undefinedMappings.decrementAndGet();
+      }
       // Update stats if entry was actually removed
       internalIndexStats.incNumValues(-1);
     } else if (!found && !possiblyAlreadyRemoved && !IndexManager.isObjectModificationInplace()
@@ -573,9 +585,26 @@ public class MemoryIndexStore implements IndexStore {
     return new NonTXEntry((LocalRegion) region, entry);
   }
 
+  void clearMappings() {
+    // A bucket or a map subindex can share its statistics with other stores.
+    long keys = 0;
+    for (Object item : valueToEntriesMap.entrySet()) {
+      Map.Entry mapping = (Map.Entry) item;
+      if (mapping.getKey() != QueryService.UNDEFINED && mapping.getKey() != IndexManager.NULL) {
+        keys++;
+      }
+      Object values = mapping.getValue();
+      internalIndexStats
+          .incNumValues(values instanceof RegionEntry ? -1 : -((Collection) values).size());
+    }
+    internalIndexStats.incNumKeys(-keys);
+    clear();
+  }
+
   @Override
   public boolean clear() {
     valueToEntriesMap.clear();
+    undefinedMappings.set(0);
     if (IndexManager.isObjectModificationInplace()) {
       entryToValuesMap.clear();
     }

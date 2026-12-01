@@ -17,7 +17,6 @@ package org.apache.geode.cache.query.internal.index;
 import static java.lang.System.lineSeparator;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -53,6 +52,7 @@ import org.apache.geode.cache.query.QueryException;
 import org.apache.geode.cache.query.TypeMismatchException;
 import org.apache.geode.cache.query.internal.CompiledPath;
 import org.apache.geode.cache.query.internal.CompiledValue;
+import org.apache.geode.cache.query.internal.DefaultQuery;
 import org.apache.geode.cache.query.internal.ExecutionContext;
 import org.apache.geode.cache.query.internal.MapIndexable;
 import org.apache.geode.cache.query.internal.NullToken;
@@ -73,6 +73,7 @@ import org.apache.geode.internal.cache.TXManagerImpl;
 import org.apache.geode.internal.cache.TXStateProxy;
 import org.apache.geode.logging.internal.executors.LoggingThread;
 import org.apache.geode.logging.internal.log4j.api.LogService;
+import org.apache.geode.pdx.internal.TypeRegistry;
 import org.apache.geode.util.internal.GeodeGlossary;
 
 public class IndexManager {
@@ -91,6 +92,7 @@ public class IndexManager {
   private final boolean offHeap;
   private final boolean indexMaintenanceSynchronous;
   private int numCreators = 0;
+  private boolean refreshing;
   private int numUpdatersInProgress = 0;
   private int numUpdatersInWaiting = 0;
   private int iternameCounter = 0;
@@ -263,6 +265,30 @@ public class IndexManager {
       PartitionedIndex prIndex, boolean loadEntries)
       throws IndexNameConflictException, IndexExistsException, IndexInvalidException {
 
+    return createIndex(indexName, indexType, origIndexedExpression, origFromClause, imports,
+        externalContext, prIndex, loadEntries, true);
+  }
+
+  void createBucketIndexForQuery(PartitionedIndex parent, String imports,
+      ExecutionContext context) throws IndexNameConflictException, IndexExistsException {
+    // The query holds the parent's remove lock. Do not wait for updates or for a
+    // concurrent index creation that can itself be waiting for an updater.
+    if (!tryReserveCreator(false)) {
+      return;
+    }
+    try {
+      createIndex(parent.getName(), parent.getType(), parent.originalIndexedExpression,
+          parent.getFromClause(), imports, context, parent, true, false);
+    } finally {
+      notifyAfterUpdate();
+    }
+  }
+
+  @SuppressWarnings("deprecation")
+  private Index createIndex(String indexName, IndexType indexType, String origIndexedExpression,
+      String origFromClause, String imports, ExecutionContext externalContext,
+      PartitionedIndex prIndex, boolean loadEntries, boolean waitForConcurrentCreation)
+      throws IndexNameConflictException, IndexExistsException {
     if (QueryMonitor.isLowMemory()) {
       throw new IndexInvalidException(
           "Index creation canceled due to low memory");
@@ -374,7 +400,7 @@ public class IndexManager {
         } else {
           // Index with same name or characteristic already exists.
           // Check if index creation is complete.
-          if (!(oldIndex instanceof Index)) {
+          if (!(oldIndex instanceof Index) && waitForConcurrentCreation) {
             // Some other thread is creating the same index.
             // Wait for index to be initialized from other thread.
             ((Future) oldIndex).get();
@@ -524,36 +550,7 @@ public class IndexManager {
   public IndexData getIndex(IndexType indexType, String[] definitions,
       CompiledValue indexedExpression, ExecutionContext context)
       throws TypeMismatchException, NameResolutionException {
-    IndexData indxData = null;
-    int qItrSize = definitions.length;
-    Iterator it = indexes.values().iterator();
-    StringBuilder sb = new StringBuilder();
-    indexedExpression.generateCanonicalizedExpression(sb, context);
-    String indexExprStr = sb.toString();
-    while (it.hasNext()) {
-      int[] mapping = new int[qItrSize];
-      Object ind = it.next();
-      // Check if the returned value is instance of Index (this means
-      // the index is not in create phase, its created successfully).
-      if (!(ind instanceof Index)) {
-        continue;
-      }
-      Index index = (Index) ind;
-      if (!((IndexProtocol) ind).isMatchingWithIndexExpression(indexedExpression, indexExprStr,
-          context) || index.getType() != indexType) {
-        continue;
-      }
-
-      int matchLevel = getMatchLevel(definitions,
-          ((IndexProtocol) index).getCanonicalizedIteratorDefinitions(), mapping);
-
-      if (matchLevel == 0) {
-        indxData = new IndexData((IndexProtocol) index, 0/* Exact Match */, mapping);
-        break;
-      }
-
-    }
-    return indxData;
+    return findIndex(indexType, definitions, indexedExpression, context, true);
   }
 
   public int compareIndexData(IndexType indexType, String[] indexDefinitions,
@@ -587,145 +584,209 @@ public class IndexManager {
       CompiledValue indexedExpression, ExecutionContext context)
       throws TypeMismatchException, NameResolutionException {
 
-    Index bestIndex = null;
-    Index bestPRIndex = null;
-    int[] bestMapping = null;
+    return findIndex(indexType, definitions, indexedExpression, context, false);
+  }
 
-    int qItrSize = definitions.length;
-    int bestIndexMatchLevel = qItrSize;
-    Iterator iter = indexes.values().iterator();
-    StringBuilder sb = new StringBuilder();
-    indexedExpression.generateCanonicalizedExpression(sb, context);
-    String indexExprStr = sb.toString();
-    PartitionedIndex prIndex = null;
-    Index prevBestPRIndex = null;
-    Index prevBestIndex = null;
-
-    Index index;
-    while (iter.hasNext()) {
-      Object ind = iter.next();
-      // Check if the value is instance of FutureTask, this means
-      // the index is in create phase.
-      if (ind instanceof FutureTask) {
-        continue;
-      }
-
-      // If the index is still empty
-      if (!((AbstractIndex) ind).isPopulated()) {
-        continue;
-      }
-
-      index = (Index) ind;
-
-      if (index instanceof PartitionedIndex) {
-        prIndex = (PartitionedIndex) index;
-        // Get one of the bucket index. This index will be
-        // available on all the buckets.
-        index = prIndex.getBucketIndex();
-        if (index == null) {
+  @SuppressWarnings("deprecation")
+  private IndexData findIndex(IndexType indexType, String[] definitions,
+      CompiledValue indexedExpression, ExecutionContext context, boolean exact)
+      throws TypeMismatchException, NameResolutionException {
+    StringBuilder canonical = new StringBuilder();
+    indexedExpression.generateCanonicalizedExpression(canonical, context);
+    String expression = canonical.toString();
+    IndexData best = null;
+    AbstractIndex bestLock = null;
+    try {
+      for (Object candidate : indexes.values()) {
+        if (!(candidate instanceof AbstractIndex)) {
           continue;
         }
-      }
-
-      // System.out.println(" Index = "+index);
-      // Use simple strategy just pick first compatible index
-      if (((IndexProtocol) index).isMatchingWithIndexExpression(indexedExpression, indexExprStr,
-          context) && index.getType() == indexType) {
-
-        // For PR the matched index needs to be available on all the query buckets.
-        if (prIndex != null) {
-          try {
-
-            // Protect the PartitionedIndex from being removed when it is being used.
-            if (!prIndex.acquireIndexReadLockForRemove()) {
+        AbstractIndex owner = (AbstractIndex) candidate;
+        if (!owner.isValid() || !owner.isPopulated() || owner.getType() != indexType) {
+          continue;
+        }
+        PartitionedIndex partitioned =
+            owner instanceof PartitionedIndex ? (PartitionedIndex) owner : null;
+        AbstractIndex index =
+            partitioned == null ? owner : (AbstractIndex) partitioned.getBucketIndex();
+        if (index == null || !index.isValid()
+            || !index.isMatchingWithIndexExpression(indexedExpression, expression, context)) {
+          continue;
+        }
+        int[] mapping = new int[definitions.length];
+        int level =
+            getMatchLevel(definitions, index.getCanonicalizedIteratorDefinitions(), mapping);
+        int previous = best == null ? definitions.length : best.getMatchLevel();
+        if (level != 0 && (exact || !(previous > 0 && level < previous
+            || previous < 0 && level < 0 && level > previous))) {
+          continue;
+        }
+        if (!prepareForQuery(owner, context) || !owner.acquireIndexReadLockForRemove()) {
+          continue;
+        }
+        boolean use = false;
+        try {
+          if (partitioned != null && context.getBucketList() != null) {
+            try {
+              partitioned.verifyAndCreateMissingIndex(context.getBucketList());
+            } catch (Exception unavailable) {
               continue;
             }
-
-            prIndex.verifyAndCreateMissingIndex(context.getBucketList());
-          } catch (Exception ignored) {
-            // Index is not there on all buckets.
-            // ignore this index.
-            prIndex.releaseIndexReadLockForRemove();
-            prIndex = null;
+          }
+          if (!owner.isValid() || !index.isValid()
+              || !schemaIsCurrent(owner, context, schemaEpoch())) {
             continue;
           }
-        } else {
-          // For index on replicated regions
-          if (!((AbstractIndex) index).acquireIndexReadLockForRemove()) {
-            continue;
+          if (bestLock != null) {
+            bestLock.releaseIndexReadLockForRemove();
+          }
+          best = new IndexData(index, level, mapping);
+          bestLock = owner;
+          use = true;
+        } finally {
+          if (!use) {
+            owner.releaseIndexReadLockForRemove();
           }
         }
-
-        /*
-         * Asif : A match level of zero means exact match. A match level greater than 0 means the
-         * query from clauses have extra iterators as compared to Index resultset ( This does not
-         * neccessarily mean that Index resultset is not having extra fields. It is just that the
-         * criteria for match level is the absence or presence of extra iterators. The order of
-         * preference will be 0 , <0 , > 0 for first cut.
-         */
-        String[] indexDefinitions = ((IndexProtocol) index).getCanonicalizedIteratorDefinitions();
-
-        int[] mapping = new int[qItrSize];
-        int matchLevel = getMatchLevel(definitions, indexDefinitions, mapping);
-
-        if (matchLevel == 0) {
-          prevBestPRIndex = bestPRIndex;
-          bestPRIndex = prIndex;
-          prevBestIndex = bestIndex;
-          bestIndex = index;
-          bestIndexMatchLevel = matchLevel;
-          bestMapping = mapping;
-
-          // If we chose new index we should release lock on previous index
-          // chosen as bestIndex.
-          if (prIndex != null && prevBestPRIndex != null
-              && prevBestPRIndex instanceof PartitionedIndex) {
-            ((PartitionedIndex) prevBestPRIndex).releaseIndexReadLockForRemove();
-            prevBestPRIndex = null;
-          } else if (prevBestIndex != null) {
-            ((AbstractIndex) prevBestIndex).releaseIndexReadLockForRemove();
-            prevBestIndex = null;
-          }
+        if (level == 0) {
           break;
-        } else if ((bestIndexMatchLevel > 0 && matchLevel < bestIndexMatchLevel)
-            || (bestIndexMatchLevel < 0 && matchLevel < 0 && matchLevel > bestIndexMatchLevel)) {
-          prevBestPRIndex = bestPRIndex;
-          bestPRIndex = prIndex;
-          prevBestIndex = bestIndex;
-          bestIndex = index;
-          bestIndexMatchLevel = matchLevel;
-          bestMapping = mapping;
-        }
-
-        // release the lock if this index is not chosen as bestIndex.
-        if (prIndex != null && bestPRIndex != prIndex) {
-          prIndex.releaseIndexReadLockForRemove();
-          prIndex = null;
-        } else if (bestIndex != index) {
-          ((AbstractIndex) index).releaseIndexReadLockForRemove();
-          index = null;
-        }
-
-        // If we chose new index we should release lock on previous index
-        // chosen as bestIndex.
-        if (prevBestPRIndex != null && prevBestPRIndex instanceof PartitionedIndex) {
-          ((PartitionedIndex) prevBestPRIndex).releaseIndexReadLockForRemove();
-          prevBestPRIndex = null;
-        } else if (prevBestIndex != null) {
-          ((AbstractIndex) prevBestIndex).releaseIndexReadLockForRemove();
-          prevBestIndex = null;
         }
       }
-    }
-    if (bestIndex != null) {
-      if (logger.isDebugEnabled()) {
-        logger.debug(
-            "The best index found for index expression: {} is: {} with Match-level: {} and mapping: {}",
-            indexExprStr, bestIndex, bestIndexMatchLevel, Arrays.toString(bestMapping));
+      bestLock = null; // The caller now owns the selected read lock.
+      return best;
+    } finally {
+      if (bestLock != null) {
+        bestLock.releaseIndexReadLockForRemove();
       }
     }
-    return bestIndex != null
-        ? new IndexData((IndexProtocol) bestIndex, bestIndexMatchLevel, bestMapping) : null;
+  }
+
+  private long schemaEpoch() {
+    TypeRegistry registry = cache.getPdxRegistry();
+    return registry == null ? 0 : registry.getSchemaEpoch();
+  }
+
+  @SuppressWarnings("deprecation")
+  private boolean schemaIsCurrent(AbstractIndex index, ExecutionContext context, long epoch) {
+    if (index.getType() == IndexType.PRIMARY_KEY || epoch == 0) {
+      return true;
+    }
+    if (index instanceof PartitionedIndex) {
+      return ((PartitionedIndex) index).checkBucketEpochs(context.getBucketList(), epoch, false);
+    }
+    return currentEpoch(index, epoch);
+  }
+
+  static boolean currentEpoch(AbstractIndex index, long epoch) {
+    if (epoch == TypeRegistry.UNKNOWN_SCHEMA_EPOCH) {
+      return !index.hasMissingPdxField();
+    }
+    return index.pdxSchemaEpoch >= epoch;
+  }
+
+  private boolean prepareForQuery(AbstractIndex index, ExecutionContext context) {
+    long epoch = schemaEpoch();
+    if (schemaIsCurrent(index, context, epoch)) {
+      return true;
+    }
+    if (epoch == TypeRegistry.UNKNOWN_SCHEMA_EPOCH) {
+      return false;
+    }
+    // A query may already hold a read lock on another index (or this one).
+    // Fall back to a scan on contention, including a read-to-write upgrade.
+    if (!index.tryAcquireIndexWriteLock()) {
+      return false;
+    }
+    try {
+      if (!index.isValid()) {
+        return false;
+      }
+      epoch = schemaEpoch();
+      if (index instanceof PartitionedIndex) {
+        return ((PartitionedIndex) index).checkBucketEpochs(context.getBucketList(), epoch, true);
+      }
+      return refreshIfNeeded(index, epoch);
+    } finally {
+      index.releaseIndexWriteLockForRemove();
+    }
+  }
+
+  // The caller holds the query-visible index's write lock (the parent lock for buckets).
+  // Reserve the creator slot only if it is immediately available. An updater can hold a
+  // region entry lock and query another index, so the refresh must never wait for updaters.
+  boolean refreshIfNeeded(AbstractIndex index, long epoch) {
+    if (!index.isValid()) {
+      return false;
+    }
+    if (currentEpoch(index, epoch)) {
+      return true;
+    }
+    if (epoch == TypeRegistry.UNKNOWN_SCHEMA_EPOCH) {
+      return false;
+    }
+    if (!tryReserveCreator(true)) {
+      return false;
+    }
+    try {
+      if (index.needsPdxRebuild(cache.getPdxRegistry()) && !rebuildForPdx(index)) {
+        return false;
+      }
+      index.pdxSchemaEpoch = epoch;
+      return true;
+    } finally {
+      synchronized (indexes) {
+        refreshing = false;
+        numCreators--;
+        indexes.notifyAll();
+      }
+    }
+  }
+
+  private boolean tryReserveCreator(boolean refresh) {
+    synchronized (indexes) {
+      if (numCreators != 0 || numUpdatersInProgress != 0
+          || (updater != null && updater.outstandingTasks.get() != 0)) {
+        return false;
+      }
+      numCreators++;
+      refreshing = refresh;
+      return true;
+    }
+  }
+
+  private boolean rebuildForPdx(AbstractIndex index) {
+    TXManagerImpl transactions = (TXManagerImpl) cache.getCacheTransactionManager();
+    TXStateProxy tx = cache.isClient() ? null : transactions.pauseTransaction();
+    boolean previous = cache.getPdxReadSerializedOverride();
+    LocalRegion local = (LocalRegion) region;
+    boolean creationThread = local.isIndexCreationThread();
+    try {
+      DefaultQuery.clearPdxThreadLocals();
+      cache.setPdxReadSerializedOverride(true);
+      local.setFlagForIndexCreationThread(true);
+      index.resetMissingPdxFields();
+      long start = index.updateIndexUpdateStats();
+      try {
+        index.rebuildIndexData();
+      } finally {
+        index.updateIndexUpdateStats(start);
+      }
+      return true;
+    } catch (IMQException | RuntimeException e) {
+      index.markValid(false);
+      if (!region.isDestroyed()) {
+        setPRIndexAsInvalid(index);
+      }
+      logger.warn("Unable to refresh index {} after PDX schema evolution", index.getName(), e);
+      return false;
+    } finally {
+      DefaultQuery.clearPdxThreadLocals();
+      local.setFlagForIndexCreationThread(creationThread);
+      cache.setPdxReadSerializedOverride(previous);
+      if (!cache.isClient()) {
+        transactions.unpauseTransaction(tx);
+      }
+    }
   }
 
   /*
@@ -896,6 +957,15 @@ public class IndexManager {
     boolean oldReadSerialized = cache.getPdxReadSerializedOverride();
     cache.setPdxReadSerializedOverride(true);
     try {
+      DefaultQuery.clearPdxThreadLocals();
+      long epoch = schemaEpoch();
+      for (Index candidate : indexSet) {
+        AbstractIndex index = (AbstractIndex) candidate;
+        if (!index.isPopulated()) {
+          // Maintenance skips unpopulated indexes.
+          index.pdxSchemaEpoch = epoch;
+        }
+      }
       Iterator entryIter = ((LocalRegion) region).getBestIterator(true);
       while (entryIter.hasNext()) {
         RegionEntry entry = (RegionEntry) entryIter.next();
@@ -935,6 +1005,7 @@ public class IndexManager {
         throw new MultiIndexCreationException(exceptionsMap);
       }
     } finally {
+      DefaultQuery.clearPdxThreadLocals();
       cache.setPdxReadSerializedOverride(oldReadSerialized);
       notifyAfterUpdate();
     }
@@ -991,7 +1062,7 @@ public class IndexManager {
    */
   private void processAction(RegionEntry entry, int action, int opCode) throws QueryException {
     final long startPA = getCachePerfStats().startIndexUpdate();
-    Boolean initialPdxReadSerialized = cache.getPdxReadSerializedOverride();
+    boolean initialPdxReadSerialized = cache.getPdxReadSerializedOverride();
     cache.setPdxReadSerializedOverride(true);
     TXStateProxy tx = null;
     if (!cache.isClient()) {
@@ -1131,8 +1202,11 @@ public class IndexManager {
         }
       }
     } finally {
+      DefaultQuery.clearPdxThreadLocals();
       cache.setPdxReadSerializedOverride(initialPdxReadSerialized);
-      ((TXManagerImpl) cache.getCacheTransactionManager()).unpauseTransaction(tx);
+      if (!cache.isClient()) {
+        ((TXManagerImpl) cache.getCacheTransactionManager()).unpauseTransaction(tx);
+      }
 
       getCachePerfStats().endIndexUpdate(startPA);
     }
@@ -1176,8 +1250,13 @@ public class IndexManager {
       ++numCreators;
       // Asif : If there exists any updater thread in progress
       // we should not allow index creation to proceed.
-      while (numUpdatersInProgress > 0) {
-        ((LocalRegion) getRegion()).getCancelCriterion().checkCancelInProgress(null);
+      while (numUpdatersInProgress > 0 || refreshing) {
+        try {
+          ((LocalRegion) region).getCancelCriterion().checkCancelInProgress(null);
+        } catch (RuntimeException e) {
+          notifyAfterUpdate();
+          throw e;
+        }
         boolean interrupted = Thread.interrupted();
         try {
           indexes.wait();
@@ -1216,11 +1295,13 @@ public class IndexManager {
    * going on.
    *
    */
+  @SuppressWarnings("deprecation")
   private void recreateAllIndexesForRegion() {
 
-    long start = 0;
     waitBeforeUpdate();
+    boolean previous = cache.getPdxReadSerializedOverride();
     try {
+      cache.setPdxReadSerializedOverride(true);
       // opCode is ignored for this operation
       for (final Object ind : indexes.values()) {
         // Check if the value is instance of FutureTask, this means
@@ -1229,17 +1310,26 @@ public class IndexManager {
           continue;
         }
         IndexProtocol index = (IndexProtocol) ind;
-        if (index.getType() == IndexType.FUNCTIONAL || index.getType() == IndexType.HASH) {
-          AbstractIndex aIndex = ((AbstractIndex) index);
-          start = ((AbstractIndex) index).updateIndexUpdateStats();
-          ((AbstractIndex) index).recreateIndexData();
-          ((AbstractIndex) index).updateIndexUpdateStats(start);
-
+        if (index.isValid() && (index.getType() == IndexType.FUNCTIONAL
+            || index.getType() == IndexType.HASH)) {
+          AbstractIndex abstractIndex = (AbstractIndex) index;
+          long start = abstractIndex.updateIndexUpdateStats();
+          DefaultQuery.clearPdxThreadLocals();
+          try {
+            long epoch = schemaEpoch();
+            abstractIndex.resetMissingPdxFields();
+            abstractIndex.recreateIndexData();
+            abstractIndex.pdxSchemaEpoch = epoch;
+          } finally {
+            abstractIndex.updateIndexUpdateStats(start);
+          }
         }
       }
     } catch (Exception e) {
       throw new IndexInvalidException(e);
     } finally {
+      DefaultQuery.clearPdxThreadLocals();
+      cache.setPdxReadSerializedOverride(previous);
       notifyAfterUpdate();
     }
   }
@@ -1254,7 +1344,12 @@ public class IndexManager {
     synchronized (indexes) {
       ++numUpdatersInWaiting;
       while (numCreators > 0) {
-        ((LocalRegion) getRegion()).getCancelCriterion().checkCancelInProgress(null);
+        try {
+          ((LocalRegion) region).getCancelCriterion().checkCancelInProgress(null);
+        } catch (RuntimeException e) {
+          numUpdatersInWaiting--;
+          throw e;
+        }
         boolean interrupted = Thread.interrupted();
         try {
           indexes.wait();
@@ -1400,7 +1495,8 @@ public class IndexManager {
 
     private volatile boolean shutdownRequested = false;
 
-    private final BlockingQueue pendingTasks;
+    private final AtomicLong outstandingTasks = new AtomicLong();
+    private final BlockingQueue<Object[]> pendingTasks;
 
     /**
      * Creates instance of IndexUpdaterThread
@@ -1410,10 +1506,10 @@ public class IndexManager {
       // Check if threshold is set.
       if (updateThreshold > 0) {
         // Create a bounded queue.
-        pendingTasks = new ArrayBlockingQueue(updateThreshold);
+        pendingTasks = new ArrayBlockingQueue<>(updateThreshold);
       } else {
         // Create non-bounded queue.
-        pendingTasks = new LinkedBlockingQueue();
+        pendingTasks = new LinkedBlockingQueue<>();
       }
     }
 
@@ -1422,7 +1518,13 @@ public class IndexManager {
       task[0] = action;
       task[1] = entry;
       task[2] = opCode;
-      pendingTasks.add(task);
+      outstandingTasks.incrementAndGet();
+      try {
+        pendingTasks.add(task);
+      } catch (RuntimeException e) {
+        outstandingTasks.decrementAndGet();
+        throw e;
+      }
     }
 
     /**
@@ -1455,11 +1557,15 @@ public class IndexManager {
             break;
           }
           try {
-            Object[] task = (Object[]) pendingTasks.take();
+            Object[] task = pendingTasks.take();
             if (shutdownRequested) {
               break;
             }
-            updateIndexes(task);
+            try {
+              updateIndexes(task);
+            } finally {
+              outstandingTasks.decrementAndGet();
+            }
           } catch (InterruptedException ignore) {
             return; // give up (exit the thread)
           }
@@ -1591,6 +1697,14 @@ public class IndexManager {
      */
     @Override
     public Index call() {
+      try {
+        return createAndPopulate();
+      } finally {
+        DefaultQuery.clearPdxThreadLocals();
+      }
+    }
+
+    private Index createAndPopulate() {
       Index index = null;
       String indexedExpression = helper.getCanonicalizedIndexedExpression();
       String fromClause = helper.getCanonicalizedFromClause();
@@ -1656,6 +1770,9 @@ public class IndexManager {
         boolean indexCreatedSuccessfully = false;
         try {
           ((LocalRegion) region).setFlagForIndexCreationThread(true);
+          aIndex.setPdxFieldName(helper);
+          aIndex.pdxSchemaEpoch = schemaEpoch();
+          DefaultQuery.clearPdxThreadLocals();
           aIndex.initializeIndex(loadEntries);
           logger.info((loadEntries ? "Initialized and loaded entries into the index "
               : "Initialized but entries not yet loaded into the index " + indexName

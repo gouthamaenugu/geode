@@ -944,20 +944,28 @@ public class CompactRangeIndex extends AbstractIndex {
   }
 
   @Override
+  boolean hasUndefinedMapping() {
+    return !(indexStore instanceof MemoryIndexStore)
+        || ((MemoryIndexStore) indexStore).hasUndefinedMapping();
+  }
+
+  void clearMappings() {
+    if (indexStore instanceof MemoryIndexStore) {
+      ((MemoryIndexStore) indexStore).clearMappings();
+    } else {
+      indexStore.clear();
+    }
+  }
+
+  @Override
   void recreateIndexData() throws IMQException {
-    indexStore.clear();
-    int numKeys = (int) internalIndexStats.getNumberOfKeys();
-    if (numKeys > 0) {
-      internalIndexStats.incNumKeys(-numKeys);
-    }
-    int numValues = (int) internalIndexStats.getNumberOfValues();
-    if (numValues > 0) {
-      internalIndexStats.incNumValues(-numValues);
-    }
-    int updates = (int) internalIndexStats.getNumUpdates();
-    if (updates > 0) {
-      internalIndexStats.incNumUpdates(updates);
-    }
+    recordIndexRecreation();
+    rebuildIndexData();
+  }
+
+  @Override
+  void rebuildIndexData() throws IMQException {
+    clearMappings();
     initializeIndex(true);
   }
 
@@ -1137,7 +1145,7 @@ public class CompactRangeIndex extends AbstractIndex {
       isFirstItrOnEntry = ((FunctionalIndexCreationHelper) helper).isFirstIteratorRegionEntry;
       additionalProj = ((FunctionalIndexCreationHelper) helper).additionalProj;
       Object[] params1 = {new QRegion(rgn, false)};
-      initContext = new ExecutionContext(params1, cache);
+      initContext = newIndexExecutionContext(params1);
       if (isFirstItrOnEntry) {
         indexInitIterators = fromIterators;
       } else {
@@ -1304,7 +1312,7 @@ public class CompactRangeIndex extends AbstractIndex {
       dQRegion.setEntry(
           VMThinRegionEntryHeap.getEntryFactory().createEntry((RegionEntryContext) rgn, 0, value));
       Object[] params = {dQRegion};
-      ExecutionContext context = new ExecutionContext(params, cache);
+      ExecutionContext context = newIndexExecutionContext(params);
       context.newScope(IndexCreationHelper.INDEX_QUERY_SCOPE_ID);
       try {
         if (dependencyGraph != null) {
@@ -1342,7 +1350,7 @@ public class CompactRangeIndex extends AbstractIndex {
       DummyQRegion dQRegion = new DummyQRegion(rgn);
       dQRegion.setEntry(target);
       Object[] params = {dQRegion};
-      ExecutionContext context = new ExecutionContext(params, cache);
+      ExecutionContext context = newIndexExecutionContext(params);
       context.newScope(IndexCreationHelper.INDEX_QUERY_SCOPE_ID);
       try {
         if (dependencyGraph != null) {

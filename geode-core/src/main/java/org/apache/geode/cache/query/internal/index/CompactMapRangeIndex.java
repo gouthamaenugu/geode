@@ -60,6 +60,12 @@ public class CompactMapRangeIndex extends AbstractMapIndex {
   @Override
   void recreateIndexData() throws IMQException {
     entryToMapKeyIndexKeyMap.clear();
+    for (AbstractIndex child : mapKeyToValueIndex.values()) {
+      ((CompactRangeIndex) child).clearMappings();
+    }
+    if (getPRIndex() == null) {
+      internalIndexStats.incNumMapIndexKeys(-mapKeyToValueIndex.size());
+    }
     mapKeyToValueIndex.clear();
     initializeIndex(true);
   }

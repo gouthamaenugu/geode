@@ -137,6 +137,10 @@ public class ExecutionContext {
     methodInvocationAuthorizer = queryConfigurationService.getMethodAuthorizer();
   }
 
+  protected void noteMissingPdxField(String className, boolean resolvedByReflection) {
+    // Only index evaluation retains this information between executions.
+  }
+
   Optional<ScheduledFuture> getCancellationTask() {
     return cancellationTask;
   }

@@ -1605,34 +1605,36 @@ public class CqServiceImpl implements CqService {
   }
 
   /**
-   * Applies the query on the event. This method takes care of the performance related changed done
-   * to improve the CQ-query performance. When CQ-query is executed first time, it saves the query
-   * related information in the execution context and uses that info in later executions.
+   * Applies the CQ to the event, reusing the execution context after the first evaluation.
    */
-  private boolean evaluateQuery(CqQueryImpl cQuery, Object[] event) throws Exception {
+  boolean evaluateQuery(CqQueryImpl cQuery, Object[] event) throws Exception {
     ExecutionContext execContext = cQuery.getQueryExecutionContext();
     execContext.reset();
     execContext.setBindArguments(event);
-    boolean status = false;
+    try {
+      boolean status = false;
 
-    // Check if the CQ query is executed once.
-    // If not execute the query in normal way.
-    // During this phase the query execution related info are stored in the
-    // ExecutionContext.
-    if (execContext.getScopeNum() <= 0) {
-      SelectResults results =
-          (SelectResults) ((DefaultQuery) cQuery.getQuery()).executeUsingContext(execContext);
-      if (results != null && results.size() > 0) {
-        status = true;
+      // Check if the CQ query is executed once.
+      // If not execute the query in normal way.
+      // During this phase the query execution related info are stored in the
+      // ExecutionContext.
+      if (execContext.getScopeNum() <= 0) {
+        SelectResults results =
+            (SelectResults) ((DefaultQuery) cQuery.getQuery()).executeUsingContext(execContext);
+        if (results != null && results.size() > 0) {
+          status = true;
+        }
+      } else {
+        // Execute using the saved query info (in ExecutionContext).
+        // This avoids building resultSet, index look-up, generating build-plans
+        // that are not required for; query execution on single object.
+        CompiledSelect cs = ((DefaultQuery) (cQuery.getQuery())).getSelect();
+        status = cs.evaluateCq(execContext);
       }
-    } else {
-      // Execute using the saved query info (in ExecutionContext).
-      // This avoids building resultSet, index look-up, generating build-plans
-      // that are not required for; query execution on single object.
-      CompiledSelect cs = ((DefaultQuery) (cQuery.getQuery())).getSelect();
-      status = cs.evaluateCq(execContext);
+      return status;
+    } finally {
+      DefaultQuery.clearPdxThreadLocals();
     }
-    return status;
   }
 
   @Override

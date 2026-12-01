@@ -23,19 +23,16 @@ import org.apache.geode.cache.EntryDestroyedException;
 import org.apache.geode.cache.Region;
 import org.apache.geode.cache.query.AmbiguousNameException;
 import org.apache.geode.cache.query.FunctionDomainException;
-import org.apache.geode.cache.query.Index;
 import org.apache.geode.cache.query.IndexType;
 import org.apache.geode.cache.query.NameResolutionException;
 import org.apache.geode.cache.query.QueryInvocationTargetException;
 import org.apache.geode.cache.query.QueryService;
 import org.apache.geode.cache.query.SelectResults;
 import org.apache.geode.cache.query.TypeMismatchException;
-import org.apache.geode.cache.query.internal.index.AbstractIndex;
 import org.apache.geode.cache.query.internal.index.AbstractMapIndex;
 import org.apache.geode.cache.query.internal.index.IndexData;
 import org.apache.geode.cache.query.internal.index.IndexProtocol;
 import org.apache.geode.cache.query.internal.index.IndexUtils;
-import org.apache.geode.cache.query.internal.index.PartitionedIndex;
 import org.apache.geode.cache.query.internal.parse.OQLLexerTokenTypes;
 import org.apache.geode.cache.query.internal.types.StructTypeImpl;
 import org.apache.geode.cache.query.internal.types.TypeUtils;
@@ -656,24 +653,22 @@ public class CompiledComparison extends AbstractCompiledValue
         indexData = QueryUtils.getAvailableIndexIfAny(path, context, _operator);
       }
 
-      if (indexCannotBeUsed(context, indexData)) {
-        Index prIndex = ((AbstractIndex) indexData.getIndex()).getPRIndex();
-        if (prIndex != null) {
-          ((PartitionedIndex) prIndex).releaseIndexReadLockForRemove();
-        } else {
-          ((AbstractIndex) indexData.getIndex()).releaseIndexReadLockForRemove();
-        }
-        return null;
-      }
-
-      IndexProtocol index = null;
       if (indexData != null) {
-        index = indexData.getIndex();
-      }
-      if (index != null && index.isValid()) {
-        newIndexInfo = new IndexInfo[1];
-        newIndexInfo[0] = new IndexInfo(indexKey, path, index, indexData.getMatchLevel(),
-            indexData.getMapping(), reflectOnOperator(indexKey));
+        try {
+          if (indexCannotBeUsed(context, indexData)) {
+            return null;
+          }
+          IndexProtocol index = indexData.getIndex();
+          if (index.isValid()) {
+            newIndexInfo = new IndexInfo[] {
+                new IndexInfo(indexKey, path, index, indexData.getMatchLevel(),
+                    indexData.getMapping(), reflectOnOperator(indexKey))};
+          }
+        } finally {
+          if (newIndexInfo == null) {
+            indexData.releaseReadLock();
+          }
+        }
       }
     }
     if (newIndexInfo != null) {

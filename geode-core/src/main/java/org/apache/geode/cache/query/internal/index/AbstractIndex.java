@@ -76,6 +76,7 @@ import org.apache.geode.internal.offheap.annotations.Retained;
 import org.apache.geode.logging.internal.log4j.api.LogService;
 import org.apache.geode.pdx.PdxInstance;
 import org.apache.geode.pdx.internal.PdxString;
+import org.apache.geode.pdx.internal.TypeRegistry;
 
 /**
  * This class implements abstract algorithms common to all indexes, such as index creation, use of a
@@ -113,7 +114,12 @@ public abstract class AbstractIndex implements IndexProtocol {
 
   final String[] canonicalizedDefinitions;
 
-  private boolean isValid;
+  private volatile boolean isValid;
+  volatile long pdxSchemaEpoch;
+  private String pdxFieldName;
+  private Set<String> pdxClassesWithMissingField;
+  private volatile boolean missingPdxField;
+  private volatile boolean reflectedPdxField;
 
   protected IndexedExpressionEvaluator evaluator;
 
@@ -161,6 +167,67 @@ public abstract class AbstractIndex implements IndexProtocol {
     } else {
       internalIndexStats = createStats(indexName);
     }
+  }
+
+  void setPdxFieldName(IndexCreationHelper helper) {
+    // Restrict the precise dependency and UNDEFINED fast path to a single
+    // attribute of a region value. A dependent iterator can omit whole rows.
+    if (canonicalizedDefinitions.length == 1 && canonicalizedDefinitions[0].matches("/[\\w/-]+")) {
+      String prefix = helper.canonicalizedIteratorNames[0] + ".";
+      if (indexedExpression.startsWith(prefix)) {
+        String attribute = indexedExpression.substring(prefix.length());
+        if (attribute.matches("[a-zA-Z_$][a-zA-Z0-9_$]*")) {
+          pdxFieldName = attribute;
+          pdxClassesWithMissingField = ConcurrentHashMap.newKeySet();
+        }
+      }
+    }
+  }
+
+  boolean needsPdxRebuild(TypeRegistry registry) {
+    if (!missingPdxField) {
+      return false;
+    }
+    if (pdxFieldName == null) {
+      return true;
+    }
+    for (String className : pdxClassesWithMissingField) {
+      if (registry.getFieldEpoch(className, pdxFieldName) > pdxSchemaEpoch) {
+        return reflectedPdxField || hasUndefinedMapping();
+      }
+    }
+    return false;
+  }
+
+  void resetMissingPdxFields() {
+    missingPdxField = false;
+    reflectedPdxField = false;
+    if (pdxClassesWithMissingField != null) {
+      pdxClassesWithMissingField.clear();
+    }
+  }
+
+  boolean hasMissingPdxField() {
+    return missingPdxField;
+  }
+
+  boolean hasUndefinedMapping() {
+    return true;
+  }
+
+  ExecutionContext newIndexExecutionContext(Object[] params) {
+    return new ExecutionContext(params, cache) {
+      @Override
+      protected void noteMissingPdxField(String className, boolean resolvedByReflection) {
+        if (pdxClassesWithMissingField != null) {
+          pdxClassesWithMissingField.add(className);
+        }
+        missingPdxField = true;
+        if (resolvedByReflection) {
+          reflectedPdxField = true;
+        }
+      }
+    };
   }
 
   /**
@@ -817,6 +884,18 @@ public abstract class AbstractIndex implements IndexProtocol {
 
   abstract void recreateIndexData() throws IMQException;
 
+  void rebuildIndexData() throws IMQException {
+    recreateIndexData();
+  }
+
+  // Region.clear() counts the previous updates again. Schema refresh counts its scan.
+  void recordIndexRecreation() {
+    int updates = (int) internalIndexStats.getNumUpdates();
+    if (updates > 0) {
+      internalIndexStats.incNumUpdates(updates);
+    }
+  }
+
   abstract void addMapping(RegionEntry entry) throws IMQException;
 
   abstract void removeMapping(RegionEntry entry, int opCode) throws IMQException;
@@ -1013,7 +1092,7 @@ public abstract class AbstractIndex implements IndexProtocol {
       isFirstItrOnKey = ((FunctionalIndexCreationHelper) helper).isFirstIteratorRegionKey;
       additionalProj = ((FunctionalIndexCreationHelper) helper).additionalProj;
       Object[] params1 = {new QRegion(rgn, false)};
-      initContext = new ExecutionContext(params1, cache);
+      initContext = newIndexExecutionContext(params1);
       canonicalIterNames = helper.canonicalizedIteratorNames;
       if (isFirstItrOnEntry) {
         indexInitIterators = fromIterators;
@@ -1052,7 +1131,7 @@ public abstract class AbstractIndex implements IndexProtocol {
       DummyQRegion dQRegion = new DummyQRegion(rgn);
       dQRegion.setEntry(target);
       Object[] params = {dQRegion};
-      ExecutionContext context = new ExecutionContext(params, cache);
+      ExecutionContext context = newIndexExecutionContext(params);
       context.newScope(IndexCreationHelper.INDEX_QUERY_SCOPE_ID);
 
       try {
@@ -2053,6 +2132,10 @@ public abstract class AbstractIndex implements IndexProtocol {
       return key.toString();
     }
     return key;
+  }
+
+  boolean tryAcquireIndexWriteLock() {
+    return removeIndexLock.writeLock().tryLock();
   }
 
   boolean acquireIndexReadLockForRemove() {

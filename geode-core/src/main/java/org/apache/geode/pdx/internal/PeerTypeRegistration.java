@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.apache.logging.log4j.Logger;
 
@@ -91,6 +92,11 @@ public class PeerTypeRegistration implements TypeRegistration {
   private Region<Object/* Integer or EnumCode */, Object/* PdxType or enum info */> idToType;
 
   private final PeerTypeRegistrationReverseMap reverseMap = new PeerTypeRegistrationReverseMap();
+
+  // Writers are serialized by classToType. Publish the epoch after the new type
+  // and its field names are visible to readers.
+  private volatile long schemaEpoch;
+  private final Map<String, Map<String, Long>> fieldEpochs = new ConcurrentHashMap<>();
 
   private final Map<String, CopyOnWriteHashSet<PdxType>> classToType = new CopyOnWriteHashMap<>();
 
@@ -211,6 +217,12 @@ public class PeerTypeRegistration implements TypeRegistration {
     // And send those types to any existing gateways.
     if (!getIdToType().isEmpty()) {
       verifyConfiguration();
+      // Initial image and disk recovery populate the region without entry callbacks.
+      for (Object value : getIdToType().values()) {
+        if (value instanceof PdxType) {
+          addToClassMap((PdxType) value);
+        }
+      }
     }
   }
 
@@ -698,31 +710,60 @@ public class PeerTypeRegistration implements TypeRegistration {
     return enums;
   }
 
-  /**
-   * adds a PdxType for a field to a {@code className => Set<PdxType>} map
-   */
-  private void updateLocalAndReverseMaps(Object key, Object value) {
+  void updateLocalAndReverseMaps(Object key, Object value) {
     reverseMap.saveToPending(key, value);
     if (value instanceof PdxType) {
-      PdxType type = (PdxType) value;
-      synchronized (classToType) {
-        if (type.getClassName().equals(JSONFormatter.JSON_CLASSNAME)) {
-          return; // no need to include here
+      addToClassMap((PdxType) value);
+    }
+  }
+
+  private void addToClassMap(PdxType type) {
+    String className = type.getClassName();
+    if (JSONFormatter.JSON_CLASSNAME.equals(className)) {
+      return;
+    }
+    synchronized (classToType) {
+      CopyOnWriteHashSet<PdxType> versions = classToType.get(className);
+      long nextEpoch = schemaEpoch;
+      if (versions == null) {
+        versions = new CopyOnWriteHashSet<>();
+      } else if (versions.contains(type)) {
+        return;
+      } else {
+        Set<PdxType> priorTypes = versions.getSnapshot();
+        for (PdxField field : type.getFields()) {
+          String fieldName = field.getFieldName();
+          if (!field.isDeleted() && findTypeWithField(priorTypes, fieldName) == null) {
+            nextEpoch = schemaEpoch + 1;
+            fieldEpochs.computeIfAbsent(className, ignored -> new ConcurrentHashMap<>())
+                .put(fieldName, nextEpoch);
+          }
         }
-        CopyOnWriteHashSet<PdxType> pdxTypeSet = classToType.get(type.getClassName());
-        if (pdxTypeSet == null) {
-          pdxTypeSet = new CopyOnWriteHashSet<>();
-        }
-        pdxTypeSet.add(type);
-        classToType.put(type.getClassName(), pdxTypeSet);
       }
+      versions.add(type);
+      classToType.put(className, versions);
+      schemaEpoch = nextEpoch;
     }
   }
 
   @Override
+  public long getSchemaEpoch() {
+    return schemaEpoch;
+  }
+
+  @Override
+  public long getFieldEpoch(String className, String fieldName) {
+    Map<String, Long> epochs = fieldEpochs.get(className);
+    return epochs == null ? 0 : epochs.getOrDefault(fieldName, 0L);
+  }
+
+  @Override
   public PdxType getPdxTypeForField(String fieldName, String className) {
-    Set<PdxType> pdxTypes = getPdxTypesForClassName(className);
-    for (PdxType pdxType : pdxTypes) {
+    return findTypeWithField(getPdxTypesForClassName(className), fieldName);
+  }
+
+  private PdxType findTypeWithField(Set<PdxType> versions, String fieldName) {
+    for (PdxType pdxType : versions) {
       if (pdxType.getPdxField(fieldName) != null) {
         return pdxType;
       }

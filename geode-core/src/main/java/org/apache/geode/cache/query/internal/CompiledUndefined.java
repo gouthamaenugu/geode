@@ -227,6 +227,8 @@ public class CompiledUndefined extends AbstractCompiledValue implements Negatabl
        */
       newIndexInfo[0] = new IndexInfo(null, _value, index, indexData.getMatchLevel(),
           indexData.getMapping(), _is_defined ? TOK_NE : TOK_EQ);
+    } else if (indexData != null) {
+      indexData.releaseReadLock();
     }
     if (newIndexInfo != null) {
       privSetIndexInfo(newIndexInfo, context);

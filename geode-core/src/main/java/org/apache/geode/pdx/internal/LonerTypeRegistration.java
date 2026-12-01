@@ -153,6 +153,18 @@ public class LonerTypeRegistration implements TypeRegistration {
   }
 
   @Override
+  public long getSchemaEpoch() {
+    TypeRegistration registration = delegate;
+    return registration == null ? 0 : registration.getSchemaEpoch();
+  }
+
+  @Override
+  public long getFieldEpoch(String className, String fieldName) {
+    TypeRegistration registration = delegate;
+    return registration == null ? 0 : registration.getFieldEpoch(className, fieldName);
+  }
+
+  @Override
   public PdxType getPdxTypeForField(String fieldName, String className) {
     initializeRegistry();
     return delegate.getPdxTypeForField(fieldName, className);

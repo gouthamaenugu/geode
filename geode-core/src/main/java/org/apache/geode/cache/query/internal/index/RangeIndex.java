@@ -1132,28 +1132,33 @@ public class RangeIndex extends AbstractIndex {
   }
 
   @Override
-  void recreateIndexData() throws IMQException {
-    /*
-     * Asif : Mark the data maps to null & call the initialization code of index
-     */
-    // TODO:Asif : The statistics data needs to be modified appropriately
-    // for the clear operation
+  boolean hasUndefinedMapping() {
+    return undefinedMappedEntries.getNumValues() != 0;
+  }
+
+  void clearMappings() {
+    internalIndexStats.incNumKeys(-valueToEntriesMap.size());
+    for (Object mappings : valueToEntriesMap.values()) {
+      internalIndexStats.incNumValues(-((RegionEntryToValuesMap) mappings).getNumValues());
+    }
+    internalIndexStats.incNumValues(-nullMappedEntries.getNumValues());
+    internalIndexStats.incNumValues(-undefinedMappedEntries.getNumValues());
+    valueToEntriesMapSize = 0;
     valueToEntriesMap.clear();
     entryToValuesMap.clear();
     nullMappedEntries.clear();
     undefinedMappedEntries.clear();
-    int numKeys = (int) internalIndexStats.getNumberOfKeys();
-    if (numKeys > 0) {
-      internalIndexStats.incNumKeys(-numKeys);
-    }
-    int numValues = (int) internalIndexStats.getNumberOfValues();
-    if (numValues > 0) {
-      internalIndexStats.incNumValues(-numValues);
-    }
-    int updates = (int) internalIndexStats.getNumUpdates();
-    if (updates > 0) {
-      internalIndexStats.incNumUpdates(updates);
-    }
+  }
+
+  @Override
+  void recreateIndexData() throws IMQException {
+    recordIndexRecreation();
+    rebuildIndexData();
+  }
+
+  @Override
+  void rebuildIndexData() throws IMQException {
+    clearMappings();
     initializeIndex(true);
   }
 
@@ -1304,7 +1309,7 @@ public class RangeIndex extends AbstractIndex {
         }
         case OQLLexerTokenTypes.TOK_NE:
         case OQLLexerTokenTypes.TOK_NE_ALT: { // add all btree values
-          NavigableMap sm = valueToEntriesMap.headMap(key, false);
+          NavigableMap sm = valueToEntriesMap;
           sm = asc ? sm : sm.descendingMap();
           // keysToRemove should be null
           addValuesToResult(sm, results, keysToRemove, limit, context);

@@ -292,6 +292,12 @@ public class ClientTypeRegistration implements TypeRegistration {
 
 
   @Override
+  public long getSchemaEpoch() {
+    // Clients look up missing fields on the server and receive no type notifications.
+    return TypeRegistry.UNKNOWN_SCHEMA_EPOCH;
+  }
+
+  @Override
   public PdxType getPdxTypeForField(String fieldName, String className) {
     for (Object value : types().values()) {
       if (value instanceof PdxType) {

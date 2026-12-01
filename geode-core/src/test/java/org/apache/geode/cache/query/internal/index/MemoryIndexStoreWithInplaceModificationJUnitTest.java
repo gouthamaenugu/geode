@@ -14,13 +14,17 @@
  */
 package org.apache.geode.cache.query.internal.index;
 
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import org.junit.After;
+import org.junit.Test;
 
 import org.apache.geode.cache.Region;
 import org.apache.geode.cache.RegionAttributes;
+import org.apache.geode.cache.query.QueryService;
 import org.apache.geode.internal.cache.LocalRegion;
 
 public class MemoryIndexStoreWithInplaceModificationJUnitTest extends MemoryIndexStoreJUnitTest {
@@ -39,6 +43,16 @@ public class MemoryIndexStoreWithInplaceModificationJUnitTest extends MemoryInde
     when(ra.getLoadFactor()).thenReturn(.75f);
     when(ra.getConcurrencyLevel()).thenReturn(16);
     return region;
+  }
+
+  @Test
+  public void removingWithAMutatedKeyUsesTheStoredUndefinedKey() throws Exception {
+    store.addMapping(QueryService.UNDEFINED, mockEntries[0]);
+    assertTrue(store.hasUndefinedMapping());
+
+    store.removeMapping("mutated", mockEntries[0]);
+
+    assertFalse(store.hasUndefinedMapping());
   }
 
   @After

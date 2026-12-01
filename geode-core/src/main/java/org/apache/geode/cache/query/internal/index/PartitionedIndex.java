@@ -226,7 +226,15 @@ public class PartitionedIndex extends AbstractIndex {
   }
 
   /**
-   * Returns the index for the bucket.
+   * Returns the index for an initialized bucket. Waiting for data while holding the index removal
+   * lock can deadlock with bucket initialization and partitioned index removal.
+   * {@link BucketMovedException} lets the partitioned query processor retry the lookup.
+   *
+   * @param pr the partitioned region
+   * @param indexName the index name
+   * @param bId the bucket ID
+   * @return the bucket index
+   * @throws QueryInvocationTargetException if the region is unavailable
    */
   public static AbstractIndex getBucketIndex(PartitionedRegion pr, String indexName, Integer bId)
       throws QueryInvocationTargetException {
@@ -235,29 +243,63 @@ public class PartitionedIndex extends AbstractIndex {
     } catch (Exception ex) {
       throw new QueryInvocationTargetException(ex.getMessage());
     }
-    PartitionedRegionDataStore prds = pr.getDataStore();
-    BucketRegion bukRegion;
-    bukRegion = prds.getLocalBucketById(bId);
-    if (bukRegion == null) {
+    PartitionedRegionDataStore store = pr.getDataStore();
+    BucketRegion bucket = store == null ? null : store.getLocalBucketByIdIfInitialized(bId);
+    if (bucket == null || bucket.isDestroyed()) {
       throw new BucketMovedException("Bucket not found for the id :" + bId);
     }
-    AbstractIndex index = null;
-    if (bukRegion.getIndexManager() != null) {
-      index = (AbstractIndex) (bukRegion.getIndexManager().getIndex(indexName));
-    } else {
-      if (pr.getCache().getLogger().fineEnabled()) {
-        pr.getCache().getLogger().fine("Index Manager not found for the bucket region "
-            + bukRegion.getFullPath() + " unable to fetch the index " + indexName);
-      }
-      throw new QueryInvocationTargetException(
-          "Index Manager not found, " + " unable to fetch the index " + indexName);
+    IndexManager manager = bucket.getIndexManager();
+    AbstractIndex index = manager == null ? null : (AbstractIndex) manager.getIndex(indexName);
+    if (index == null || !index.isValid() || !index.isPopulated()) {
+      // The bucket or its index can disappear after the plan verified it.
+      throw new BucketMovedException("Index " + indexName + " unavailable on bucket " + bId);
     }
-
     return index;
   }
 
+  boolean checkBucketEpochs(List buckets, long epoch, boolean refresh) {
+    if (buckets == null) {
+      for (Object candidate : getBucketIndexes()) {
+        if (!checkBucketEpoch((AbstractIndex) candidate, epoch, refresh)) {
+          return false;
+        }
+      }
+    } else {
+      PartitionedRegionDataStore store = ((PartitionedRegion) region).getDataStore();
+      if (store == null) {
+        return false;
+      }
+      for (Object id : buckets) {
+        BucketRegion bucket = store.getLocalBucketByIdIfInitialized((Integer) id);
+        IndexManager manager = bucket == null ? null : bucket.getIndexManager();
+        AbstractIndex index = manager == null ? null : (AbstractIndex) manager.getIndex(indexName);
+        // Missing indexes are populated under the parent read lock by verifyAndCreateMissingIndex.
+        if (bucket == null || bucket.isDestroyed()
+            || (index != null && !checkBucketEpoch(index, epoch, refresh))) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  private boolean checkBucketEpoch(AbstractIndex index, long epoch, boolean refresh) {
+    if (!index.isValid() || !index.isPopulated() || index.getRegion().isDestroyed()) {
+      return false;
+    }
+    if (IndexManager.currentEpoch(index, epoch)) {
+      return true;
+    }
+    IndexManager manager = ((BucketRegion) index.getRegion()).getIndexManager();
+    return refresh && manager != null && manager.refreshIfNeeded(index, epoch);
+  }
+
   /**
-   * Verify if the index is available of the buckets. If not create index on the bucket.
+   * Verifies that the requested buckets have usable indexes, creating missing indexes when
+   * possible. Bucket initialization must never block a caller holding the index removal lock.
+   *
+   * @param buckets the bucket IDs requested by the query
+   * @throws QueryInvocationTargetException if an index is unavailable on a requested bucket
    */
   public void verifyAndCreateMissingIndex(List buckets) throws QueryInvocationTargetException {
     PartitionedRegion pr = (PartitionedRegion) getRegion();
@@ -265,12 +307,16 @@ public class PartitionedIndex extends AbstractIndex {
 
     for (Object bId : buckets) {
       // create index
-      BucketRegion bukRegion = prds.getLocalBucketById((Integer) bId);
+      BucketRegion bukRegion =
+          prds == null ? null : prds.getLocalBucketByIdIfInitialized((Integer) bId);
       if (bukRegion == null) {
         throw new QueryInvocationTargetException("Bucket not found for the id :" + bId);
       }
       IndexManager im = IndexUtils.getIndexManager(cache, bukRegion, true);
-      if (im != null && im.getIndex(indexName) == null) {
+      if (im == null) {
+        throw new QueryInvocationTargetException("Index manager not found for bucket " + bId);
+      }
+      if (im.getIndex(indexName) == null) {
         try {
           if (pr.getCache().getLogger().fineEnabled()) {
             pr.getCache().getLogger()
@@ -282,13 +328,17 @@ public class PartitionedIndex extends AbstractIndex {
           ExecutionContext externalContext = new ExecutionContext(null, bukRegion.getCache());
           externalContext.setBucketRegion(pr, bukRegion);
 
-          im.createIndex(indexName, type, originalIndexedExpression, fromClause,
-              imports, externalContext, this, true);
+          im.createBucketIndexForQuery(this, imports, externalContext);
         } catch (IndexExistsException iee) {
           // Index exists.
         } catch (IndexNameConflictException ince) {
-          // ignore.
+          // The existing index is checked below.
         }
+      }
+      AbstractIndex index = (AbstractIndex) im.getIndex(indexName);
+      if (index == null || !index.isValid() || !index.isPopulated()) {
+        throw new QueryInvocationTargetException(
+            "Index " + indexName + " unavailable on bucket " + bId);
       }
     }
   }

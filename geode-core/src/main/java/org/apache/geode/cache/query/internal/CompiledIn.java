@@ -181,6 +181,8 @@ public class CompiledIn extends AbstractCompiledValue implements Indexable {
         newIndexInfo = new IndexInfo[1];
         newIndexInfo[0] = new IndexInfo(indexKey, path, index, indexData.getMatchLevel(),
             indexData.getMapping(), TOK_EQ);
+      } else if (indexData != null) {
+        indexData.releaseReadLock();
       }
     }
     if (newIndexInfo != null) {

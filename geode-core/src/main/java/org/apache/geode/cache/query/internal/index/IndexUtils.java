@@ -66,6 +66,7 @@ public class IndexUtils {
     return idxMgr;
   }
 
+  @SuppressWarnings("deprecation")
   public static IndexData findIndex(String regionpath, String[] defintions,
       CompiledValue indexedExpression, String projectionAttributes, InternalCache cache,
       boolean usePrimaryIndex, ExecutionContext context)
@@ -95,9 +96,11 @@ public class IndexUtils {
       }
     }
 
-    // If Primary Key Index not found or is not valid search for FUNCTIONAL
-    // Index
-    if (indxData == null || !indxData._index.isValid()) {
+    if (indxData != null && !indxData._index.isValid()) {
+      indxData.releaseReadLock();
+      indxData = null;
+    }
+    if (indxData == null) {
       if (useOnlyExactIndexs) {
         indxData =
             qs.getIndex(regionpath, defintions, IndexType.FUNCTIONAL, indexedExpression, context);
@@ -105,15 +108,19 @@ public class IndexUtils {
         indxData = qs.getBestMatchIndex(regionpath, defintions, IndexType.FUNCTIONAL,
             indexedExpression, context);
       }
-    } else {
-      // if exact PRIMARY_KEY Index not found then try to find exact FUNCTIONAL Index
-      if (indxData._matchLevel != 0) {
-        IndexData functionalIndxData = qs.getIndex(regionpath, defintions,
-            IndexType.FUNCTIONAL /* do not use pk index */, indexedExpression, context);
-        // if FUNCTIONAL Index is exact match then use or else use PRIMARY_KEY Index
-        if (functionalIndxData != null && functionalIndxData._index.isValid()) {
-          indxData = functionalIndxData;
-        }
+    } else if (indxData._matchLevel != 0) {
+      // Prefer an exact functional index to a partial primary or hash match.
+      IndexData functional;
+      try {
+        functional = qs.getIndex(regionpath, defintions,
+            IndexType.FUNCTIONAL, indexedExpression, context);
+      } catch (TypeMismatchException | NameResolutionException | RuntimeException failure) {
+        indxData.releaseReadLock();
+        throw failure;
+      }
+      if (functional != null) {
+        indxData.releaseReadLock();
+        indxData = functional;
       }
     }
     return indxData;

@@ -252,11 +252,14 @@ public class AttributeDescriptor {
           return pdxType.getPdxField(_name).getFieldType().getDefaultValue();
         }
       }
+      executionContext.noteMissingPdxField(className, false);
       // if the field is not present in any of the versions try to
       // invoke implicit method call
       if (!isMethodAlreadySearchedAndNotFound(className, _name)) {
         try {
-          return readFieldFromDeserializedObject(pdxInstance, executionContext);
+          Object result = readFieldFromDeserializedObject(pdxInstance, executionContext);
+          executionContext.noteMissingPdxField(className, true);
+          return result;
         } catch (NameNotFoundException ex) {
           updateClassToMethodsMap(pdxInstance.getClassName(), _name);
           throw ex;

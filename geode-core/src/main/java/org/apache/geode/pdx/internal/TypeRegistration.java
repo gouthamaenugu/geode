@@ -79,6 +79,14 @@ public interface TypeRegistration {
    *
    * @return PdxType or null if field not present
    */
+  default long getSchemaEpoch() {
+    return 0;
+  }
+
+  default long getFieldEpoch(String className, String fieldName) {
+    return 0;
+  }
+
   PdxType getPdxTypeForField(String fieldName, String className);
 
   /**

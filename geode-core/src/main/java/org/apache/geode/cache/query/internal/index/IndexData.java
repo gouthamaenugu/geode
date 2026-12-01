@@ -52,6 +52,12 @@ public class IndexData {
     _matchLevel = matchLevel;
   }
 
+  public void releaseReadLock() {
+    AbstractIndex index = (AbstractIndex) _index;
+    PartitionedIndex parent = (PartitionedIndex) index.getPRIndex();
+    (parent == null ? index : parent).releaseIndexReadLockForRemove();
+  }
+
   public IndexProtocol getIndex() {
     return _index;
   }

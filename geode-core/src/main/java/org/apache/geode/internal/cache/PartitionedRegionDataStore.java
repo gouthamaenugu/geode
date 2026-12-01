@@ -1778,6 +1778,17 @@ public class PartitionedRegionDataStore implements HasCachePerfStats {
   }
 
 
+  /**
+   * Returns an initialized local bucket without waiting for its initial image.
+   *
+   * @param bucketId the bucket ID
+   * @return the initialized bucket, or null if it is absent or still initializing
+   */
+  public BucketRegion getLocalBucketByIdIfInitialized(Integer bucketId) {
+    BucketRegion bucket = localBucket2RegionMap.get(bucketId);
+    return bucket != null && bucket.isInitialized() ? bucket : null;
+  }
+
   /*
    * @return an initialized local bucket or null
    */

@@ -485,6 +485,16 @@ public class TypeRegistry {
    * @param className the PdxTypes for this class would be searched
    * @return PdxType having the field or null if not found
    */
+  public static final long UNKNOWN_SCHEMA_EPOCH = -1;
+
+  public long getSchemaEpoch() {
+    return distributedTypeRegistry.getSchemaEpoch();
+  }
+
+  public long getFieldEpoch(String className, String fieldName) {
+    return distributedTypeRegistry.getFieldEpoch(className, fieldName);
+  }
+
   public PdxType getPdxTypeForField(String fieldName, String className) {
     return distributedTypeRegistry.getPdxTypeForField(fieldName, className);
   }
